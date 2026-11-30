@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
@@ -13,7 +13,7 @@ from ..services.auth_service import (
     verify_password, hash_password, create_access_token,
     get_authenticated_user, get_current_user, require_admin,
 )
-from ..services.sms import client_sms, normaliser_telephone
+from ..services.sms import ErreurSMS, client_sms, envoyer_sms, message_reinitialisation, normaliser_telephone, sms_actif
 
 router = APIRouter(prefix="/api/auth", tags=["Authentification"])
 
@@ -249,6 +249,49 @@ def update_user(
 
     db.commit(); db.refresh(user)
     return user
+
+
+class ResultatReinitialisation(BaseModel):
+    username: str
+    telephone: str | None
+    mot_de_passe_initial: str
+    sms: str                      # ENVOYE | ECHEC | NON_CONFIGURE | SANS_NUMERO
+    message: str | None = None
+
+
+@router.post("/users/{user_id}/reinitialiser-mot-de-passe", response_model=ResultatReinitialisation)
+def reinitialiser_mot_de_passe(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Remet le mot de passe par défaut (à changer à la prochaine connexion) et prévient
+    la personne par SMS si elle a un numéro."""
+    if user_id == current_user.id:
+        raise HTTPException(400, "Changez votre propre mot de passe depuis votre profil")
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(404, "Utilisateur introuvable")
+
+    mdp = settings.chauffeur_mot_de_passe_initial
+    user.hashed_password = hash_password(mdp)
+    user.doit_changer_mdp = True
+
+    if not user.telephone:
+        statut, erreur = "SANS_NUMERO", "Aucun numéro de téléphone"
+    elif not sms_actif():
+        statut, erreur = "NON_CONFIGURE", "SMS non configurés sur le serveur"
+    else:
+        try:
+            with client_sms() as client:
+                envoyer_sms(user.telephone, message_reinitialisation(user.username, mdp), client)
+            user.identifiants_envoyes_at = datetime.now(timezone.utc)
+            statut, erreur = "ENVOYE", None
+        except ErreurSMS as e:
+            statut, erreur = "ECHEC", str(e)
+    db.commit()
+    return ResultatReinitialisation(username=user.username, telephone=user.telephone,
+                                    mot_de_passe_initial=mdp, sms=statut, message=erreur)
 
 
 @router.delete("/users/{user_id}", status_code=204)

@@ -176,3 +176,17 @@ def message_identifiants(username: str, mot_de_passe: str) -> str:
         + (f"Téléchargez l'application : {lien}\n" if (lien := settings.app_mobile_url.strip()) else "")
         + "Bienvenue sur eFlotte !"
     )
+
+
+def message_reinitialisation(username: str, mot_de_passe: str) -> str:
+    """SMS envoyé par « Réinitialiser le mot de passe » (page Comptes utilisateurs)."""
+    return (
+        "Bonjour,\n"
+        "Le mot de passe de votre compte eFlotte a été réinitialisé.\n"
+        "Vos identifiants de connexion :\n"
+        f"- Identifiant : {username}\n"
+        f"- Mot de passe : {mot_de_passe}\n"
+        "Connectez-vous puis choisissez un nouveau mot de passe (demandé à la connexion).\n"
+        + (f"Application : {lien}\n" if (lien := settings.app_mobile_url.strip()) else "")
+        + "eFlotte - Camusat"
+    )
