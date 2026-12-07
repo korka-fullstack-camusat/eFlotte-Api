@@ -21,6 +21,7 @@ from ..services.auth_service import (
     get_authenticated_user, get_current_user, require_chauffeur, require_editor,
 )
 from ..services.checklist_modele import PHOTOS, modele_public, valider_reponses
+from ..services.inspections_export import incidents_excel, lignes_incidents, nom_fichier_pdf, rapport_pdf
 from ..services.notifications import envoyer_push, notifier
 from ..services.sms import ErreurSMS, client_sms, envoyer_sms, sms_actif
 
@@ -274,6 +275,25 @@ def get_photo(
 
 
 # ── App chauffeur ──────────────────────────────────────────────────────────
+
+@router.get("/rapports/{rapport_id}/pdf")
+def get_rapport_pdf(
+    rapport_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_authenticated_user),
+):
+    """Rapport complet en PDF (réponses, points critiques, photos, signature)."""
+    rapport = _rapport_ou_404(db, rapport_id, user)
+    photos = {
+        p.position: p.data
+        for p in db.query(PhotoInspection).filter(PhotoInspection.rapport_id == rapport.id).all()
+    }
+    return Response(
+        content=rapport_pdf(rapport, photos),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{nom_fichier_pdf(rapport)}"'},
+    )
+
 
 @router.get("/moi", response_model=MonEspace)
 def mon_espace(db: Session = Depends(get_db), user: User = Depends(require_chauffeur)):
@@ -625,6 +645,54 @@ def suivi_chauffeurs(db: Session = Depends(get_db), _: User = Depends(get_curren
     return lignes
 
 
+def _filtrer_rapports(query, q: str | None, type_rapport: str | None, user_id: int | None,
+                      date_debut: date | None, date_fin: date | None):
+    """Filtres communs de la liste des rapports et de l'export des incidents."""
+    if q:
+        motif = f"%{q.strip()}%"
+        query = query.filter(or_(
+            RapportInspection.nom_chauffeur.ilike(motif),
+            RapportInspection.immatriculation.ilike(motif),
+        ))
+    if type_rapport in TYPES_RAPPORT:
+        query = query.filter(RapportInspection.type_rapport == type_rapport)
+    if user_id:
+        query = query.filter(RapportInspection.user_id == user_id)
+    if date_debut:
+        query = query.filter(RapportInspection.date_rapport >= date_debut)
+    if date_fin:
+        query = query.filter(RapportInspection.date_rapport <= date_fin)
+    return query
+
+
+@router.get("/incidents/excel")
+def exporter_incidents(
+    q: str | None = Query(None),
+    type_rapport: str | None = Query(None),
+    user_id: int | None = Query(None),
+    date_debut: date | None = Query(None),
+    date_fin: date | None = Query(None),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """Excel des incidents : une ligne par point critique non conforme (filtres de la liste)."""
+    rapports = (
+        _filtrer_rapports(db.query(RapportInspection), q, type_rapport, user_id, date_debut, date_fin)
+        .filter(RapportInspection.nb_critiques > 0)
+        .order_by(RapportInspection.created_at.desc())
+        .all()
+    )
+    lignes = lignes_incidents(rapports)
+    nom = f"incidents_critiques_{date.today():%Y-%m-%d}.xlsx"
+    return Response(
+        content=incidents_excel(lignes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{nom}"',
+                 "X-Nombre-Incidents": str(len(lignes)),
+                 "Access-Control-Expose-Headers": "X-Nombre-Incidents, Content-Disposition"},
+    )
+
+
 @router.get("/rapports", response_model=RapportPage)
 def list_rapports(
     q: str | None = Query(None, description="Chauffeur ou immatriculation"),
@@ -638,27 +706,13 @@ def list_rapports(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    query = db.query(RapportInspection)
-    if q:
-        motif = f"%{q.strip()}%"
-        query = query.filter(or_(
-            RapportInspection.nom_chauffeur.ilike(motif),
-            RapportInspection.immatriculation.ilike(motif),
-        ))
+    query = _filtrer_rapports(db.query(RapportInspection), q, type_rapport, user_id, date_debut, date_fin)
     if statut == "conforme":
         query = query.filter(RapportInspection.nb_non_conformes == 0)
     elif statut == "anomalies":
         query = query.filter(RapportInspection.nb_non_conformes > 0)
     elif statut == "critique":
         query = query.filter(RapportInspection.nb_critiques > 0)
-    if type_rapport in TYPES_RAPPORT:
-        query = query.filter(RapportInspection.type_rapport == type_rapport)
-    if user_id:
-        query = query.filter(RapportInspection.user_id == user_id)
-    if date_debut:
-        query = query.filter(RapportInspection.date_rapport >= date_debut)
-    if date_fin:
-        query = query.filter(RapportInspection.date_rapport <= date_fin)
     total = query.count()
     items = (
         query.order_by(RapportInspection.created_at.desc())
