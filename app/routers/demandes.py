@@ -7,7 +7,7 @@ import html
 import logging
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -17,6 +17,7 @@ from ..database import SessionLocal, get_db
 from ..models.demande import NATURES_DEMANDE, STATUTS_DEMANDE, DemandeVehicule, NotificationChauffeur
 from ..models.user import User
 from ..services.auth_service import get_current_user, require_chauffeur, require_editor
+from ..services.demandes_export import demandes_excel
 from ..services.email import ErreurEmail, envoyer_email
 from ..services.notifications import envoyer_push, notifier
 
@@ -162,6 +163,20 @@ def mes_demandes(
 
 # ── Plateforme de gestion ──────────────────────────────────────────────────
 
+def _filtrer(req, nature: str | None, statut: str | None, q: str | None):
+    """Filtres communs de la liste et de l'export Excel."""
+    if nature:
+        req = req.filter(DemandeVehicule.nature == nature.upper())
+    if statut:
+        req = req.filter(DemandeVehicule.statut == statut.upper())
+    if q and q.strip():
+        motif = f"%{q.strip()}%"
+        req = req.filter(or_(DemandeVehicule.immatriculation.ilike(motif), DemandeVehicule.nom_chauffeur.ilike(motif),
+                             DemandeVehicule.technicien.ilike(motif), DemandeVehicule.position.ilike(motif),
+                             DemandeVehicule.description.ilike(motif)))
+    return req
+
+
 @router.get("", response_model=DemandePage)
 def lister(
     nature: str | None = None,
@@ -172,19 +187,30 @@ def lister(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    req = db.query(DemandeVehicule)
-    if nature:
-        req = req.filter(DemandeVehicule.nature == nature.upper())
-    if statut:
-        req = req.filter(DemandeVehicule.statut == statut.upper())
-    if q and q.strip():
-        motif = f"%{q.strip()}%"
-        req = req.filter(or_(DemandeVehicule.immatriculation.ilike(motif), DemandeVehicule.nom_chauffeur.ilike(motif),
-                             DemandeVehicule.technicien.ilike(motif), DemandeVehicule.position.ilike(motif),
-                             DemandeVehicule.description.ilike(motif)))
+    req = _filtrer(db.query(DemandeVehicule), nature, statut, q)
     total = req.count()
     items = req.order_by(DemandeVehicule.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
     return DemandePage(items=items, total=total)
+
+
+@router.get("/excel")
+def exporter_excel(
+    nature: str | None = None,
+    statut: str | None = None,
+    q: str | None = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """Excel de toutes les demandes (filtres de la page), entêtes bleu Camusat."""
+    demandes = _filtrer(db.query(DemandeVehicule), nature, statut, q).order_by(DemandeVehicule.created_at.desc()).all()
+    nom = f"demandes_chauffeurs_{datetime.now(timezone.utc):%Y-%m-%d}.xlsx"
+    return Response(
+        content=demandes_excel(demandes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{nom}"',
+                 "X-Nombre-Demandes": str(len(demandes)),
+                 "Access-Control-Expose-Headers": "X-Nombre-Demandes, Content-Disposition"},
+    )
 
 
 @router.get("/stats")
