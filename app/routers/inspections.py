@@ -21,7 +21,9 @@ from ..services.auth_service import (
     get_authenticated_user, get_current_user, require_chauffeur, require_editor,
 )
 from ..services.checklist_modele import PHOTOS, modele_public, valider_reponses
-from ..services.inspections_export import incidents_excel, lignes_incidents, nom_fichier_pdf, rapport_pdf
+from ..services.inspections_export import (
+    checklists_excel, incidents_excel, lignes_incidents, nom_fichier_pdf, rapport_pdf,
+)
 from ..services.notifications import envoyer_push, notifier
 from ..services.sms import ErreurSMS, client_sms, envoyer_sms, sms_actif
 
@@ -693,6 +695,46 @@ def exporter_incidents(
     )
 
 
+def _filtre_statut(query, statut: str | None):
+    if statut == "conforme":
+        return query.filter(RapportInspection.nb_non_conformes == 0)
+    if statut == "anomalies":
+        return query.filter(RapportInspection.nb_non_conformes > 0)
+    if statut == "critique":
+        return query.filter(RapportInspection.nb_critiques > 0)
+    return query
+
+
+@router.get("/checklists/excel")
+def exporter_checklists(
+    q: str | None = Query(None),
+    statut: str | None = Query(None, pattern="^(conforme|anomalies|critique)$"),
+    type_rapport: str | None = Query(None),
+    user_id: int | None = Query(None),
+    date_debut: date | None = Query(None),
+    date_fin: date | None = Query(None),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    """Excel complet des checklists (filtres de la liste) : une ligne par checklist, toutes les réponses."""
+    query = _filtre_statut(
+        _filtrer_rapports(db.query(RapportInspection), q, type_rapport, user_id, date_debut, date_fin), statut)
+    rapports = query.order_by(RapportInspection.created_at.desc()).all()
+    ids = [r.id for r in rapports]
+    photos = dict(
+        db.query(PhotoInspection.rapport_id, func.count(PhotoInspection.id))
+        .filter(PhotoInspection.rapport_id.in_(ids)).group_by(PhotoInspection.rapport_id).all()
+    ) if ids else {}
+    nom = f"checklists_{date.today():%Y-%m-%d}.xlsx"
+    return Response(
+        content=checklists_excel(rapports, photos),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{nom}"',
+                 "X-Nombre-Checklists": str(len(rapports)),
+                 "Access-Control-Expose-Headers": "X-Nombre-Checklists, Content-Disposition"},
+    )
+
+
 @router.get("/rapports", response_model=RapportPage)
 def list_rapports(
     q: str | None = Query(None, description="Chauffeur ou immatriculation"),
@@ -706,13 +748,8 @@ def list_rapports(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    query = _filtrer_rapports(db.query(RapportInspection), q, type_rapport, user_id, date_debut, date_fin)
-    if statut == "conforme":
-        query = query.filter(RapportInspection.nb_non_conformes == 0)
-    elif statut == "anomalies":
-        query = query.filter(RapportInspection.nb_non_conformes > 0)
-    elif statut == "critique":
-        query = query.filter(RapportInspection.nb_critiques > 0)
+    query = _filtre_statut(
+        _filtrer_rapports(db.query(RapportInspection), q, type_rapport, user_id, date_debut, date_fin), statut)
     total = query.count()
     items = (
         query.order_by(RapportInspection.created_at.desc())

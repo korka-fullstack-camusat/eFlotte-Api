@@ -281,3 +281,138 @@ def incidents_excel(lignes: list[list]) -> bytes:
     sortie = io.BytesIO()
     wb.save(sortie)
     return sortie.getvalue()
+
+
+# ── Excel complet des checklists (une ligne par checklist, toutes les réponses) ──────────────
+
+BLEU_XL = "003C71"
+BLEU_XL_2 = "1E5A96"                      # alterné avec BLEU_XL pour distinguer les sections
+COLONNES_INFOS = [                         # (entête, largeur)
+    ("N°", 7), ("Date", 12), ("Envoyée le", 17), ("Type", 12), ("Chauffeur", 22), ("Filiale", 18),
+    ("Immatriculation", 16), ("Marque", 14), ("Modèle", 16), ("Kilométrage (km)", 15),
+    ("Visite technique", 15), ("Instructeur", 18),
+]
+COLONNES_BILAN = [
+    ("Commentaires", 40), ("Points non conformes", 13), ("Points critiques", 12),
+    ("Résultat", 13), ("Photos", 9), ("Signée", 9),
+]
+
+
+def _resultat(r) -> str:
+    return "Critique" if r.nb_critiques else "Anomalies" if r.nb_non_conformes else "Conforme"
+
+
+def _sans_fuseau(d: datetime | None):
+    if not d:
+        return None
+    return d.astimezone(FUSEAU).replace(tzinfo=None) if d.tzinfo else d
+
+
+def checklists_excel(rapports: list, photos_par_rapport: dict[int, int]) -> bytes:
+    """Une ligne par checklist, une colonne par point du formulaire (réponse + commentaire),
+    groupées par section sous une double entête bleue, comme dans l'app."""
+    from openpyxl.styles import Border, Side
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Checklists"
+    blanc_gras = Font(bold=True, color="FFFFFF")
+    centre = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    trait = Side(style="thin", color="D1D5DB")
+    bordure = Border(left=trait, right=trait, top=trait, bottom=trait)
+
+    # Colonnes : infos, puis chaque section (ses points + « Autres »), puis le bilan
+    groupes: list[tuple[str, list[tuple[str, int]], str]] = [("Rapport", COLONNES_INFOS, BLEU_XL)]
+    for i, s in enumerate(SECTIONS):
+        cols = [(f"{libelle}{' ⚠' if critique else ''}", 18) for _, libelle, critique in s["items"]]
+        cols.append(("Autres", 22))
+        groupes.append((f"{s['titre']} — {s['question']}", cols, BLEU_XL_2 if i % 2 == 0 else BLEU_XL))
+    groupes.append(("Bilan", COLONNES_BILAN, BLEU_XL))
+
+    col = 1
+    for titre, cols, couleur in groupes:
+        fond = PatternFill("solid", fgColor=couleur)
+        debut = col
+        for entete, largeur in cols:
+            c = ws.cell(row=2, column=col, value=entete)
+            c.font, c.fill, c.alignment, c.border = blanc_gras, fond, centre, bordure
+            ws.column_dimensions[get_column_letter(col)].width = largeur
+            col += 1
+        ws.merge_cells(start_row=1, start_column=debut, end_row=1, end_column=col - 1)
+        g = ws.cell(row=1, column=debut, value=titre)
+        g.font, g.fill, g.alignment = Font(bold=True, color="FFFFFF", size=12), fond, centre
+        for k in range(debut, col):
+            ws.cell(row=1, column=k).fill = fond
+            ws.cell(row=1, column=k).border = bordure
+    ws.row_dimensions[1].height = 24
+    ws.row_dimensions[2].height = 45
+
+    rouge = Font(bold=True, color="DC2626")
+    fond_rouge = PatternFill("solid", fgColor="FEE2E2")
+    vert = Font(color="047857")
+    zebre = PatternFill("solid", fgColor="EFF6FF")
+    couleurs_resultat = {"Critique": "DC2626", "Anomalies": "B45309", "Conforme": "047857"}
+
+    for n, r in enumerate(rapports, start=1):
+        reps = (r.reponses or {}).get("items") or {}
+        autres = (r.reponses or {}).get("autres") or {}
+        valeurs: list = [
+            r.id, r.date_rapport, _sans_fuseau(r.created_at), LIBELLES_TYPE.get(r.type_rapport, r.type_rapport),
+            r.nom_chauffeur, r.filiale or "", r.immatriculation, r.marque or "", r.modele or "",
+            r.kilometrage, r.visite_technique, r.nom_instructeur or "",
+        ]
+        styles: dict[int, tuple] = {}
+        for s in SECTIONS:
+            for cle, _, _ in s["items"]:
+                rep = reps.get(cle) or {}
+                valeur = rep.get("valeur")
+                texte = _libelle_reponse(cle, valeur) if valeur else "—"
+                if rep.get("commentaire"):
+                    texte = f"{texte} : {rep['commentaire']}"
+                valeurs.append(texte)
+                if valeur and est_non_conforme(cle, valeur):
+                    styles[len(valeurs)] = (rouge, fond_rouge)
+                elif valeur:
+                    styles[len(valeurs)] = (vert, None)
+            valeurs.append(autres.get(s["cle"]) or "")
+        resultat = _resultat(r)
+        valeurs += [r.commentaires or "", r.nb_non_conformes, r.nb_critiques, resultat,
+                    photos_par_rapport.get(r.id, 0), "Oui" if r.signature else "Non"]
+        styles[len(valeurs) - 2] = (Font(bold=True, color=couleurs_resultat[resultat]), None)
+
+        ws.append(valeurs)
+        ligne = ws.max_row
+        for k in range(1, len(valeurs) + 1):
+            c = ws.cell(row=ligne, column=k)
+            c.border = bordure
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+            if n % 2 == 0:
+                c.fill = zebre
+            if k in styles:
+                police, fond = styles[k]
+                c.font = police
+                if fond:
+                    c.fill = fond
+        ws.cell(row=ligne, column=2).number_format = "DD/MM/YYYY"
+        ws.cell(row=ligne, column=3).number_format = "DD/MM/YYYY HH:MM"
+        ws.cell(row=ligne, column=10).number_format = "# ##0"
+        ws.cell(row=ligne, column=11).number_format = "DD/MM/YYYY"
+
+    ws.freeze_panes = "H3"   # entêtes et colonnes jusqu'à l'immatriculation toujours visibles
+    ws.auto_filter.ref = f"A2:{get_column_letter(col - 1)}{max(ws.max_row, 2)}"
+
+    # 2e feuille : légende des réponses
+    leg = wb.create_sheet("Légende")
+    leg.append(["Réponse", "Signification"])
+    for c in leg[1]:
+        c.font, c.fill = blanc_gras, PatternFill("solid", fgColor=BLEU_XL)
+    for ligne in [
+        ("Vert", "Réponse conforme"), ("Rouge (fond rouge clair)", "Réponse non conforme"),
+        ("⚠ dans l'entête", "Point critique"), ("Réponse : texte", "Commentaire du chauffeur sur ce point"),
+    ]:
+        leg.append(ligne)
+    leg.column_dimensions["A"].width, leg.column_dimensions["B"].width = 26, 44
+
+    sortie = io.BytesIO()
+    wb.save(sortie)
+    return sortie.getvalue()
